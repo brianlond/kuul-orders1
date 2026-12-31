@@ -4600,6 +4600,7 @@ function initStatsTab() {
   }
   loadStatsReport();
   loadKeyMetrics();
+  loadTaxReport();
 }
 
 function setStatsView(view) {
@@ -5154,6 +5155,274 @@ function renderKeyMetrics() {
     });
     kmCharts.push(chart);
   });
+}
+
+// ── Estadísticas: Impuestos (reporte CDTFA) ──────────────────
+// Every non-cancelled, non-test sale in a chosen period, split by how it was
+// taxed: tax collected, resale to a customer with a seller permit, or no tax
+// and no permit (still taxable — tax that wasn't collected). Amounts come
+// from what each order actually charged: net sales = total − shipping − tax,
+// which already reflects line and order discounts on both orders and POS.
+let txRange = 'q';
+let txData = null;
+
+function txGetRange(range) {
+  const today = kmStartOfDay(new Date());
+  const y = today.getFullYear(), m = today.getMonth();
+  const qStart = mo => new Date(y, Math.floor(mo / 3) * 3, 1);
+  let start, end; // end is inclusive (a day)
+  if (range === 'q') { start = qStart(m); end = new Date(start.getFullYear(), start.getMonth() + 3, 0); }
+  else if (range === 'lastq') { const cur = qStart(m); start = new Date(cur.getFullYear(), cur.getMonth() - 3, 1); end = new Date(cur.getFullYear(), cur.getMonth(), 0); }
+  else if (range === 'month') { start = new Date(y, m, 1); end = new Date(y, m + 1, 0); }
+  else if (range === 'lastmonth') { start = new Date(y, m - 1, 1); end = new Date(y, m, 0); }
+  else if (range === 'year') { start = new Date(y, 0, 1); end = new Date(y, 11, 31); }
+  else {
+    const from = document.getElementById('tx-from')?.value;
+    const to = document.getElementById('tx-to')?.value;
+    if (!from || !to) return null;
+    start = new Date(from + 'T00:00:00'); end = new Date(to + 'T00:00:00');
+    if (end < start) [start, end] = [end, start];
+  }
+  const quarter = (range === 'q' || range === 'lastq') ? ` · Q${Math.floor(start.getMonth() / 3) + 1} ${start.getFullYear()}` : '';
+  return { start, end, label: `${kmFmtDayYear(start)} – ${kmFmtDayYear(end)}${quarter}` };
+}
+
+function setTaxRange(range) {
+  if (range === 'custom' && !txGetRange('custom')) { showToast('⚠️ Elige ambas fechas'); return; }
+  txRange = range;
+  document.getElementById('tx-custom').style.display = range === 'custom' ? 'flex' : 'none';
+  loadTaxReport();
+}
+
+function openTaxCustom() {
+  const r = txGetRange(txRange) || txGetRange('q');
+  document.getElementById('tx-from').value = kmDayKey(r.start);
+  document.getElementById('tx-to').value = kmDayKey(r.end);
+  document.getElementById('tx-custom').style.display = 'flex';
+  document.querySelectorAll('#tx-presets button').forEach(b => b.classList.toggle('active', b.dataset.range === 'custom'));
+}
+
+// Supabase returns at most 1000 rows per request, so page through the period.
+// is_test=not.is.true keeps rows whose is_test was never set (POS sales).
+async function txFetchOrders(fromIso, toIso) {
+  const rows = [];
+  for (let offset = 0; ; ) {
+    const batch = await supabase(`orders?select=id,created_at,client,business,permit,seller,status,payment_status,notes,subtotal,shipping,tax_rate,tax_amount,total&is_test=not.is.true&status=neq.Cancelada&created_at=gte.${fromIso}&created_at=lt.${toIso}&order=id.asc&limit=1000&offset=${offset}`) || [];
+    rows.push(...batch);
+    if (!batch.length) break;
+    offset += batch.length;
+  }
+  return rows;
+}
+
+const txRound = n => Math.round((n + Number.EPSILON) * 100) / 100;
+const txMoney = n => '$' + (n || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+function txClassify(o) {
+  const total = parseFloat(o.total) || 0;
+  const shipping = parseFloat(o.shipping) || 0;
+  const tax = parseFloat(o.tax_amount) || 0;
+  const subtotal = parseFloat(o.subtotal) || 0;
+  const net = txRound(total - shipping - tax);
+  const permit = (o.permit || '').trim();
+  const kind = tax > 0.004 ? 'taxable' : permit ? 'resale' : 'untaxed';
+  return {
+    id: o.id, date: new Date(o.created_at), client: o.client || '', business: o.business || '', permit,
+    seller: o.seller || '', source: (o.notes || '').startsWith('Venta en caja') ? 'Caja' : 'Orden',
+    status: o.status || '', payment: o.payment_status || '',
+    subtotal: txRound(subtotal), discount: txRound(Math.max(0, subtotal - net)), net, shipping: txRound(shipping),
+    rate: tax > 0.004 ? parseFloat(o.tax_rate) || 0 : 0, tax: txRound(tax), total: txRound(total), kind
+  };
+}
+
+const TX_KIND_LABEL = { taxable: 'Con tax', resale: 'Reventa (seller permit)', untaxed: 'Sin tax y sin permit' };
+
+function txAggregate(orders) {
+  const rows = orders.map(txClassify);
+  const sum = (list, k) => txRound(list.reduce((s, r) => s + r[k], 0));
+  const byKind = k => rows.filter(r => r.kind === k);
+  const taxable = byKind('taxable'), resale = byKind('resale'), untaxed = byKind('untaxed');
+
+  const rateMap = new Map();
+  taxable.forEach(r => {
+    const e = rateMap.get(r.rate) || { rate: r.rate, orders: 0, net: 0, tax: 0 };
+    e.orders++; e.net += r.net; e.tax += r.tax;
+    rateMap.set(r.rate, e);
+  });
+  const rates = [...rateMap.values()].map(e => ({ ...e, net: txRound(e.net), tax: txRound(e.tax) })).sort((a, b) => b.net - a.net);
+  // Estimate the tax that wasn't collected at the period's most-used rate.
+  const estRate = rates[0]?.rate || parseFloat(document.getElementById('tax-rate')?.value) || 10.25;
+
+  const permitMap = new Map();
+  resale.forEach(r => {
+    const key = r.permit.toUpperCase() + '|' + r.business.toLowerCase();
+    const e = permitMap.get(key) || { permit: r.permit, business: r.business, client: r.client, orders: 0, net: 0 };
+    e.orders++; e.net += r.net;
+    permitMap.set(key, e);
+  });
+  const permits = [...permitMap.values()].map(e => ({ ...e, net: txRound(e.net) })).sort((a, b) => b.net - a.net);
+
+  const unpaid = rows.filter(r => r.payment !== 'Pagado');
+  return {
+    rows, taxable, resale, untaxed, rates, permits, estRate,
+    totals: {
+      orders: rows.length,
+      net: sum(rows, 'net'), discount: sum(rows, 'discount'), shipping: sum(rows, 'shipping'),
+      tax: sum(rows, 'tax'), total: sum(rows, 'total'),
+      taxableNet: sum(taxable, 'net'), resaleNet: sum(resale, 'net'), untaxedNet: sum(untaxed, 'net'),
+      untaxedEstTax: txRound(sum(untaxed, 'net') * estRate / 100),
+      unpaidCount: unpaid.length, unpaidTotal: sum(unpaid, 'total')
+    }
+  };
+}
+
+async function loadTaxReport() {
+  const el = document.getElementById('tax-report');
+  if (!el) return;
+  const r = txGetRange(txRange);
+  if (!r) return;
+  document.querySelectorAll('#tx-presets button').forEach(b => b.classList.toggle('active', b.dataset.range === txRange));
+  document.getElementById('tx-range-label').textContent = r.label;
+  el.innerHTML = '<div class="km-empty">Cargando...</div>';
+  try {
+    const orders = await txFetchOrders(r.start.toISOString(), kmAddDays(r.end, 1).toISOString());
+    txData = { range: r, ...txAggregate(orders) };
+    renderTaxReport();
+  } catch (e) {
+    console.error(e);
+    el.innerHTML = '<div class="km-empty">❌ Error cargando el reporte de impuestos</div>';
+  }
+}
+
+function txTable(head, rows, emptyText) {
+  if (!rows.length) return `<div class="tx-empty">${emptyText}</div>`;
+  return `<div class="tx-table-wrap"><table class="tx-table">
+    <thead><tr>${head.map(h => `<th class="${h.num ? 'num' : ''}">${h.label}</th>`).join('')}</tr></thead>
+    <tbody>${rows.map(r => `<tr>${r.map((c, i) => `<td class="${head[i].num ? 'num' : ''}">${c}</td>`).join('')}</tr>`).join('')}</tbody>
+  </table></div>`;
+}
+
+function renderTaxReport() {
+  const el = document.getElementById('tax-report');
+  if (!el || !txData) return;
+  const { totals: t, rates, permits, untaxed, estRate } = txData;
+  if (!t.orders) { el.innerHTML = '<div class="km-empty">No hay ventas en este periodo</div>'; return; }
+  const num = id => '#' + String(id).padStart(5, '0');
+  const fmtDate = d => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+
+  const tiles = [
+    { label: 'Ventas totales', value: t.net, sub: `${t.orders} órdenes · sin tax ni envío` },
+    { label: 'Ventas con tax', value: t.taxableNet, sub: `${txData.taxable.length} órdenes` },
+    { label: 'Tax cobrado', value: t.tax, sub: 'lo que se le cobró a los clientes', strong: true },
+    { label: 'Ventas a revendedores', value: t.resaleNet, sub: `${txData.resale.length} órdenes con seller permit` },
+    { label: 'Sin tax y sin permit', value: t.untaxedNet, sub: `${untaxed.length} órdenes`, warn: untaxed.length > 0 },
+    { label: 'Envíos cobrados', value: t.shipping, sub: 'cobrados aparte, sin tax' }
+  ];
+
+  el.innerHTML = `
+    <div class="km-tiles">${tiles.map(x => `
+      <div class="tx-tile ${x.warn ? 'warn' : ''} ${x.strong ? 'strong' : ''}">
+        <div class="km-tile-label">${x.warn ? '⚠️ ' : ''}${x.label}</div>
+        <div class="km-tile-value">${txMoney(x.value)}</div>
+        <div class="tx-tile-sub">${x.sub}</div>
+      </div>`).join('')}
+    </div>
+
+    <div class="tx-section">
+      <div class="tx-section-title">Para tu declaración</div>
+      <div class="tx-lines">
+        <div class="tx-line"><span><strong>Total (gross) sales</strong><small>Ventas de productos después de descuentos, sin tax ni envío</small></span><span>${txMoney(t.net)}</span></div>
+        <div class="tx-line"><span><strong>Sales to other retailers for purposes of resale</strong><small>Clientes con seller permit (lista abajo)</small></span><span>− ${txMoney(t.resaleNet)}</span></div>
+        <div class="tx-line total"><span><strong>Ventas gravables</strong><small>Con tax ${txMoney(t.taxableNet)} + sin tax y sin permit ${txMoney(t.untaxedNet)}</small></span><span>${txMoney(t.taxableNet + t.untaxedNet)}</span></div>
+        <div class="tx-line"><span><strong>Tax cobrado a clientes</strong><small>Suma del tax de cada orden</small></span><span>${txMoney(t.tax)}</span></div>
+        ${untaxed.length ? `<div class="tx-line warn"><span><strong>Tax que no se cobró (estimado)</strong><small>${txMoney(t.untaxedNet)} de ventas sin tax y sin permit × ${estRate}%</small></span><span>${txMoney(t.untaxedEstTax)}</span></div>` : ''}
+      </div>
+      <ul class="tx-notes">
+        <li>No incluye órdenes canceladas ni de prueba. Las fechas son las de creación de cada orden.</li>
+        <li>Envíos: ${txMoney(t.shipping)} cobrados aparte y sin tax, no están dentro de las ventas totales. Confirma con tu contador si se reportan.</li>
+        ${t.unpaidCount ? `<li>Incluye ${t.unpaidCount} orden${t.unpaidCount !== 1 ? 'es' : ''} sin marcar como pagada${t.unpaidCount !== 1 ? 's' : ''} (${txMoney(t.unpaidTotal)}), porque la venta normalmente se reporta cuando se hace, no cuando se cobra.</li>` : ''}
+        <li>Esto es un resumen de lo que registró la app; confirma las cifras con tu contador antes de declarar.</li>
+      </ul>
+    </div>
+
+    <div class="tx-section">
+      <div class="tx-section-title">Tax cobrado por tasa</div>
+      ${txTable([{ label: 'Tasa' }, { label: 'Órdenes', num: true }, { label: 'Ventas con tax', num: true }, { label: 'Tax cobrado', num: true }],
+        rates.map(r => [`${r.rate}%`, r.orders, txMoney(r.net), txMoney(r.tax)]), 'No se cobró tax en este periodo')}
+    </div>
+
+    <div class="tx-section">
+      <div class="tx-section-title">Ventas a revendedores (seller permit)</div>
+      <div class="tx-section-sub">Guarda el certificado de reventa (resale certificate) de cada uno.</div>
+      ${txTable([{ label: 'Negocio' }, { label: 'Seller permit #' }, { label: 'Órdenes', num: true }, { label: 'Ventas', num: true }],
+        permits.map(p => [escapeHtml(p.business || p.client), escapeHtml(p.permit), p.orders, txMoney(p.net)]), 'No hubo ventas a revendedores en este periodo')}
+    </div>
+
+    <div class="tx-section">
+      <div class="tx-section-title">${untaxed.length ? '⚠️ ' : ''}Ventas sin tax y sin permit</div>
+      <div class="tx-section-sub">A estas órdenes no se les cobró tax y el cliente no tiene seller permit registrado. Si el cliente sí tiene permit, agrégaselo a la orden; si no, normalmente el tax se debe igual.</div>
+      ${txTable([{ label: 'Orden' }, { label: 'Fecha' }, { label: 'Cliente' }, { label: 'Origen' }, { label: 'Ventas', num: true }],
+        untaxed.map(r => [num(r.id), fmtDate(r.date), escapeHtml(r.business || r.client), r.source, txMoney(r.net)]), '✓ Todas las ventas sin tax tienen seller permit')}
+    </div>
+
+    <div class="tx-actions">
+      <button type="button" class="submit-btn tx-download" onclick="downloadTaxReport()">📥 Descargar Excel con el detalle</button>
+    </div>`;
+}
+
+function downloadTaxReport() {
+  if (!txData) return;
+  const { range: r, totals: t, rows, rates, permits, untaxed, estRate } = txData;
+  const day = d => kmDayKey(d);
+  const detail = rows.map(x => ({
+    'Orden #': x.id, 'Fecha': day(x.date), 'Cliente': x.client, 'Negocio': x.business, 'Seller permit': x.permit,
+    'Vendedor': x.seller, 'Origen': x.source, 'Estado': x.status, 'Pago': x.payment,
+    'Subtotal productos': x.subtotal, 'Descuento': x.discount, 'Ventas (sin tax ni envío)': x.net, 'Envío': x.shipping,
+    'Tasa tax %': x.rate || '', 'Tax cobrado': x.tax, 'Total cobrado': x.total, 'Tipo': TX_KIND_LABEL[x.kind]
+  }));
+  const summary = [
+    ['Reporte de impuestos', r.label],
+    [],
+    ['Total (gross) sales — ventas sin tax ni envío', t.net],
+    ['Sales for resale — clientes con seller permit', t.resaleNet],
+    ['Ventas con tax', t.taxableNet],
+    ['Ventas sin tax y sin permit', t.untaxedNet],
+    ['Ventas gravables (con tax + sin tax y sin permit)', txRound(t.taxableNet + t.untaxedNet)],
+    ['Tax cobrado a clientes', t.tax],
+    [`Tax que no se cobró (estimado a ${estRate}%)`, t.untaxedEstTax],
+    ['Envíos cobrados (sin tax)', t.shipping],
+    ['Descuentos dados', t.discount],
+    ['Total cobrado (con tax y envío)', t.total],
+    ['Órdenes', t.orders],
+    [],
+    ['Tax por tasa', ''],
+    ['Tasa %', 'Órdenes', 'Ventas con tax', 'Tax cobrado'],
+    ...rates.map(x => [x.rate, x.orders, x.net, x.tax]),
+    [],
+    ['No incluye órdenes canceladas ni de prueba. Confirma con tu contador antes de declarar.']
+  ];
+  const resaleRows = permits.map(p => ({ 'Negocio': p.business, 'Cliente': p.client, 'Seller permit #': p.permit, 'Órdenes': p.orders, 'Ventas': p.net }));
+  const untaxedRows = detail.filter((_, i) => rows[i].kind === 'untaxed');
+  const name = `LucyGlam Impuestos ${day(r.start)} a ${day(r.end)}`;
+
+  if (window.XLSX) {
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summary), 'Resumen');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(detail), 'Todas las ventas');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(resaleRows.length ? resaleRows : [{ 'Negocio': 'Sin ventas a revendedores' }]), 'Reventa (permits)');
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(untaxedRows.length ? untaxedRows : [{ 'Orden #': 'Ninguna' }]), 'Sin tax sin permit');
+    XLSX.writeFile(wb, name + '.xlsx');
+    return;
+  }
+  // Fallback if the Excel library didn't load: the detail as CSV.
+  const cols = Object.keys(detail[0] || { 'Orden #': '' });
+  const esc = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const csv = [cols.map(esc).join(','), ...detail.map(d => cols.map(c => esc(d[c])).join(','))].join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' }));
+  a.download = name + '.csv';
+  a.click();
+  URL.revokeObjectURL(a.href);
 }
 
 // ── MI PROGRESO (seller view) ────────────────────────────────
