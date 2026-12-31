@@ -579,6 +579,27 @@
 
       <div id="stats-report"></div>
       </div>
+      <div class="km-card" id="tax-report-card">
+        <div class="km-head">
+          <div>
+            <div class="km-title">Impuestos · reporte CDTFA</div>
+            <div class="km-sub" id="tx-range-label">Ventas con tax, sin tax y a revendedores del periodo que vas a declarar</div>
+          </div>
+          <div class="km-presets" id="tx-presets">
+            <button type="button" data-range="q" onclick="setTaxRange('q')">Este trimestre</button>
+            <button type="button" data-range="lastq" onclick="setTaxRange('lastq')">Trimestre pasado</button>
+            <button type="button" data-range="month" onclick="setTaxRange('month')">Este mes</button>
+            <button type="button" data-range="lastmonth" onclick="setTaxRange('lastmonth')">Mes pasado</button>
+            <button type="button" data-range="year" onclick="setTaxRange('year')">Este año</button>
+            <button type="button" data-range="custom" onclick="openTaxCustom()">Personalizado</button>
+          </div>
+        </div>
+        <div class="km-custom" id="tx-custom" style="display:none;">
+          <input type="date" id="tx-from"> <span>–</span> <input type="date" id="tx-to">
+          <button type="button" onclick="setTaxRange('custom')">Aplicar</button>
+        </div>
+        <div id="tax-report"><div class="km-empty">Cargando...</div></div>
+      </div>
     </div>
   </main>
 
